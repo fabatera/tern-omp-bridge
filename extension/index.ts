@@ -7,10 +7,11 @@ import type {
 	AgentToolUpdateCallback,
 	ExtensionAPI,
 	ExtensionContext,
-	ToolRenderResultOptions,
 } from "@oh-my-pi/pi-coding-agent";
-import { computed, For, type Signal, signal, type UiEvent, type UiKind, UiNode } from "@oh-my-pi/pi-tui";
+import { type Signal, type UiEvent, UiNode, signal } from "@oh-my-pi/pi-tui";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { TspKind, TspProps } from "@oh-my-pi/pi-wire";
 import toolPrompt from "./tool.md" with { type: "text" };
 
 const MESSAGE_TYPE = "tern-bridge-event";
@@ -19,6 +20,8 @@ const MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_NODE_COUNT = 8_000;
 const MAX_NODE_DEPTH = 40;
 const MAX_VIEW_ID_BYTES = 128;
+/** Per view; Tern caps a surface's sheets at 256 KiB in total. */
+const MAX_CSS_BYTES = 32 * 1024;
 const MAX_PENDING_JOBS = 128;
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MAX_TIMEOUT_SECONDS = 300;
@@ -27,8 +30,9 @@ const LONG_POLL_MS = 19_000;
 const CLIENT_LEASE_MS = 35_000;
 const SHUTDOWN_DISPOSE_MS = 750;
 /**
- * Whether omp draws through Tern, which knows every kind a view may use. A plain terminal (a
- * session resumed outside Tern) paints only omp's own kinds, so recorded views are left out there.
+ * Whether this host paints Tern's node kinds. A plain terminal has no painter for Tern-only kinds
+ * (`el`, a Tern canvas tree), so recorded views are drawn only inside Tern; outside it the tool
+ * result keeps its text.
  */
 const DRAWS_TERN_VIEWS = Boolean(process.env.TERN_PANE);
 
@@ -47,11 +51,13 @@ type ViewSnapshot = {
 	id: string;
 	view: UpstreamNode;
 	title?: string;
+	/** Program stylesheet for the view's `el` nodes, installed on omp's surface. */
+	css?: string;
 	ownerCallId: string;
 };
 
 type BridgeEffect =
-	| { type: "show"; id: string; view: UpstreamNode; title?: string }
+	| { type: "show"; id: string; view: UpstreamNode; title?: string; css?: string }
 	| { type: "close"; id: string }
 	| { type: "emit"; data: JsonValue };
 
@@ -132,7 +138,6 @@ interface BridgeState {
 	views: Map<string, ActiveView>;
 	updates: Map<string, AgentToolUpdateCallback<ExecDetails>>;
 	activeCallId?: string;
-	/** Bumped on every view change; inline views read it to redraw. */
 	revision: Signal<number>;
 	shutdown: AbortController;
 }
@@ -224,16 +229,37 @@ function disabledItems(value: JsonValue): JsonValue {
 	return result;
 }
 
-/** Names `UiNode` takes as node configuration or event handlers, never as wire props. */
-const NODE_ATTRIBUTES: Record<string, true> = {
+function nodeKey(identity: string): string {
+	return Bun.hash(identity).toString(36);
+}
+
+function textNode(content: string, props: Omit<TspProps<"text">, "text" | "spans"> = {}): UiNode {
+	return new UiNode("text", { ...props, text: content });
+}
+
+function colNode(children: readonly UiNode[] | (() => readonly UiNode[]), props: TspProps<"col"> = {}): UiNode {
+	return new UiNode("col", { ...props, children });
+}
+
+const UI_NODE_FIELD_NAMES: Readonly<Record<string, true>> = {
 	children: true,
 	key: true,
 	ref: true,
 	reveal: true,
 	scroll: true,
-	propKey: true,
-	propRef: true,
-	term: true,
+	onToggle: true,
+	onSelect: true,
+	onActivate: true,
+	onRange: true,
+	onAction: true,
+	onChange: true,
+	onEdit: true,
+	onUndo: true,
+	onSend: true,
+	onFocus: true,
+	onEvent: true,
+	onKey: true,
+	onPaste: true,
 };
 
 function toUiNode(
@@ -247,6 +273,7 @@ function toUiNode(
 	const props: { [key: string]: JsonValue } = { ...(upstream.p ?? {}) };
 	const sourceKey = Object.hasOwn(props, "key") ? props.key : upstream.key;
 	if (sourceKey !== undefined && typeof sourceKey !== "string") throw new Error("native node key must be a string");
+	delete props.key;
 	if (!interactive) {
 		// A superseded or replayed view stays on screen but takes no input.
 		delete props.actions;
@@ -257,22 +284,22 @@ function toUiNode(
 		if (upstream.k === "editor" || upstream.k === "input") props.readonly = true;
 		if (upstream.k === "el" && props.tag === "input") props.disabled = true;
 	}
+	const key = typeof sourceKey === "string" ? nodeKey(`${path}/${sourceKey}`) : undefined;
+	const children = upstream.c?.map((child, index) =>
+		toUiNode(child, interactive, `${path}/${key ?? index}`, depth + 1, count),
+	);
 	const attributes: Record<string, unknown> = {};
 	for (const [name, value] of Object.entries(props)) {
-		if (!NODE_ATTRIBUTES[name] && !/^on[A-Z]/.test(name)) attributes[name] = value;
+		if (UI_NODE_FIELD_NAMES[name]) continue;
+		attributes[name] = value;
 	}
+	// A wire `ref` is a data prop; UiNode's `ref` is a node callback, so it travels under its alias.
+	if (props.ref !== undefined) attributes.propRef = props.ref;
+	if (children && children.length > 0) attributes.children = children;
+	// Wire nodes carry a reveal/scroll request beside their props; UiNode takes them as attributes.
 	if (upstream.reveal !== undefined) attributes.reveal = upstream.reveal;
 	if (upstream.scroll !== undefined) attributes.scroll = upstream.scroll;
-	// Hashed so a key never carries the keypath separator `/` and stays unique per view.
-	const nativeKey = typeof sourceKey === "string" ? Bun.hash(`${path}/${sourceKey}`).toString(36) : undefined;
-	if (nativeKey !== undefined) attributes.key = nativeKey;
-	if (upstream.c) {
-		attributes.children = upstream.c.map((child, index) =>
-			toUiNode(child, interactive, `${path}/${nativeKey ?? index}`, depth + 1, count),
-		);
-	}
-	// Tern draws the kind natively; omp does not check it against its own vocabulary.
-	return new UiNode(upstream.k as UiKind, attributes);
+	return new UiNode(upstream.k as TspKind, attributes, key);
 }
 
 function parseEffect(value: unknown): BridgeEffect {
@@ -280,12 +307,16 @@ function parseEffect(value: unknown): BridgeEffect {
 	if (value.type === "show") {
 		const id = viewId(value.id);
 		if (value.title !== undefined && typeof value.title !== "string") throw new Error("show title must be a string");
-		// A view's `css` is installed by the window plugin with `tern.css`; omp 19 has no stylesheet API.
+		if (value.css !== undefined && typeof value.css !== "string") throw new Error("show css must be a string");
+		if (typeof value.css === "string" && Buffer.byteLength(value.css) > MAX_CSS_BYTES) {
+			throw new Error(`show css exceeds ${MAX_CSS_BYTES} bytes`);
+		}
 		return {
 			type: "show",
 			id,
 			view: parseUpstreamNode(value.view),
 			...(typeof value.title === "string" ? { title: value.title } : {}),
+			...(typeof value.css === "string" && value.css.length > 0 ? { css: value.css } : {}),
 		};
 	}
 	if (value.type === "close") return { type: "close", id: viewId(value.id) };
@@ -494,13 +525,15 @@ function applyEffect(
 			view: effect.view,
 			ownerCallId,
 			...(effect.title !== undefined ? { title: effect.title } : {}),
+			...(effect.css !== undefined ? { css: effect.css } : {}),
 		};
 		state.views.set(effect.id, { snapshot });
 		refresh(state, ownerCallId);
 		return;
 	}
 	if (effect.type === "close") {
-		const ownerCallId = state.views.get(effect.id)?.snapshot.ownerCallId ?? callId;
+		const existing = state.views.get(effect.id)?.snapshot;
+		const ownerCallId = existing?.ownerCallId ?? callId;
 		state.views.delete(effect.id);
 		refresh(state, ownerCallId);
 		return;
@@ -797,84 +830,84 @@ function currentSnapshots(state: BridgeState, callId: string, snapshots: readonl
 	return snapshots.filter(snapshot => snapshot.ownerCallId === callId);
 }
 
-type ShownView = { snapshot: ViewSnapshot; active: boolean };
+function dispatchViewEvent(state: BridgeState, id: string, ownerCallId: string, event: UiEvent): boolean {
+	const active = state.alive && !state.closed && state.views.get(id)?.snapshot.ownerCallId === ownerCallId;
+	if (active) {
+		// Events omp does not model arrive raw (`ev`, no `type`); the Luau side matches on `type`.
+		const raw = event as UiEvent & { ev?: string };
+		const normalized = raw.type === undefined && raw.ev !== undefined ? ({ ...raw, type: raw.ev } as UiEvent) : event;
+		void createPendingJob(
+			state,
+			{ id: "", op: "action", view: id, event: normalized },
+			ownerCallId,
+			CALLBACK_TIMEOUT_MS,
+			state.shutdown.signal,
+		).catch(error => {
+			logger.warn(`Tern bridge action failed: ${errorMessage(error)}`);
+		});
+	}
+	return true;
+}
 
 /**
- * One inline view of a call: the live snapshot while the call still owns it, else the snapshot its
- * result recorded, inert. The node is rebuilt only when that snapshot or its interactivity changes.
+ * A snapshot's titled native node. Its stylesheet is installed under a content
+ * hash, so identical CSS shares one sheet and replayed views keep their look on
+ * any surface. Tern confines the sheet to omp's surface, not to the view: views
+ * scope their own selectors. An interactive view hands every event from its
+ * subtree to the Tern window plugin, which runs the script's `omp.on_action`.
  */
-function inlineView(state: BridgeState, details: ExecDetails, id: string): UiNode {
-	const recorded = details.views.find(snapshot => snapshot.id === id);
-	const shown = computed<ShownView | undefined>(() => {
-		state.revision();
-		const live = state.alive && !state.closed ? state.views.get(id)?.snapshot : undefined;
-		if (live?.ownerCallId === details.callId) return { snapshot: live, active: true };
-		return recorded ? { snapshot: recorded, active: false } : undefined;
-	}, { equals: (a, b) => a?.snapshot === b?.snapshot && a?.active === b?.active });
+function viewNode(
+	state: BridgeState | undefined,
+	snapshot: ViewSnapshot,
+	interactive: boolean,
+	path: string,
+): UiNode {
+	if (snapshot.css !== undefined) installNativeStylesheet(`omp-tern-${Bun.hash(snapshot.css).toString(36)}`, snapshot.css);
+	const view = toUiNode(snapshot.view, interactive, path);
+	const body = snapshot.title !== undefined
+		? colNode([textNode(snapshot.title, { role: "omp.tool.title" }), view])
+		: view;
+	if (!interactive || !state) return body;
 	return new UiNode("col", {
-		children: () => {
-			const view = shown();
-			return view ? viewNode(view.snapshot, view.active, `tern/${details.callId}/${id}`) : undefined;
-		},
-		onEvent: (event: UiEvent) => {
-			if (!shown()?.active) return;
-			// Events omp does not model arrive raw (`ev`, no `type`); the Luau side matches on `type`.
-			const raw = event as UiEvent & { ev?: string };
-			const normalized = raw.type === undefined && raw.ev !== undefined ? ({ ...raw, type: raw.ev } as UiEvent) : event;
-			void createPendingJob(
-				state,
-				{ id: "", op: "action", view: id, event: normalized },
-				details.callId,
-				CALLBACK_TIMEOUT_MS,
-				state.shutdown.signal,
-			).catch(error => {
-				logger.warn(`Tern bridge action failed: ${errorMessage(error)}`);
-			});
-		},
+		onEvent: (event: UiEvent) => dispatchViewEvent(state, snapshot.id, snapshot.ownerCallId, event),
+		children: [body],
 	});
 }
 
-/** A call's inline views, following the live session: views it shows later appear, closed ones go. */
-function inlineViews(state: BridgeState, details: ExecDetails): UiNode {
-	const ids = computed(() => {
-		state.revision();
-		return currentSnapshots(state, details.callId, details.views).map(snapshot => snapshot.id);
-	}, { equals: (a, b) => a.length === b.length && a.every((id, index) => id === b[index]) });
-	return new UiNode("col", { children: For({ each: ids, children: id => inlineView(state, details, id) }) });
+/**
+ * The views of one tool call, live while the owning bridge still runs: the
+ * revision signal repaints them when a script shows, updates or closes one.
+ */
+function viewBody(state: BridgeState | undefined, details: ExecDetails): UiNode {
+	const live = state && state.alive && !state.closed && state.id === details.bridgeId ? state : undefined;
+	return colNode(() => {
+		live?.revision();
+		const snapshots = live
+			? currentSnapshots(live, details.callId, details.views)
+			: details.views.filter(snapshot => snapshot.ownerCallId === details.callId);
+		return snapshots.map(snapshot => {
+			const current = live?.views.get(snapshot.id)?.snapshot;
+			const interactive = current !== undefined && current.ownerCallId === snapshot.ownerCallId;
+			const source = interactive && current ? current : snapshot;
+			return viewNode(live, source, interactive, `tern/${details.callId}/${snapshot.id}`);
+		});
+	});
 }
 
-/** A snapshot's node, under its title when it has one. */
-function viewNode(snapshot: ViewSnapshot, interactive: boolean, path: string): UiNode {
-	const view = toUiNode(snapshot.view, interactive, path);
-	if (snapshot.title === undefined) return view;
-	return new UiNode("col", { children: [new UiNode("text", { text: snapshot.title, role: "omp.tool.title" }), view] });
-}
-
-function resultNode(result: AgentToolResult<ExecDetails>): UiNode {
-	const details = result.details;
+function textResult(details: ExecDetails | undefined, isError: boolean): UiNode {
 	const body: UiNode[] = [];
 	if (details) {
-		if (DRAWS_TERN_VIEWS) {
-			const state = activeBridge?.id === details.bridgeId && activeBridge.alive && !activeBridge.closed
-				? activeBridge
-				: undefined;
-			if (state) body.push(inlineViews(state, details));
-			else {
-				for (const snapshot of details.views) {
-					body.push(viewNode(snapshot, false, `tern/replay/${snapshot.ownerCallId}/${snapshot.id}`));
-				}
-			}
-		}
+		if (DRAWS_TERN_VIEWS) body.push(viewBody(undefined, details));
 		if (details.result !== undefined || details.action !== undefined) {
 			const output = details.action !== undefined
 				? { result: details.result ?? null, action: details.action }
 				: details.result ?? null;
-			body.push(new UiNode("text", { text: JSON.stringify(output), wrap: "word" }));
+			body.push(textNode(JSON.stringify(output), { wrap: "word" }));
 		}
-		if (details.error) body.push(new UiNode("text", { text: details.error, role: "omp.tool.error" }));
+		if (details.error) body.push(textNode(details.error, { role: "omp.tool.error" }));
 	}
-	if (body.length === 0) body.push(new UiNode("text", { text: result.isError ? "Tern execution failed" : "No output" }));
-	return new UiNode("col", { children: body });
+	if (body.length === 0) body.push(textNode(isError ? "Tern execution failed" : "No output"));
+	return colNode(body);
 }
 
 function toolError(message: string, details: ExecDetails): AgentToolResult<ExecDetails> {
@@ -945,9 +978,25 @@ export default async function ternBridgeExtension(pi: ExtensionAPI): Promise<voi
 		},
 		// Once there is a result it replaces the call's view.
 		mergeCallAndResult: true,
-		renderCall: (args, options: ToolRenderResultOptions) =>
-			options.expanded ? new UiNode("code", { text: args.code.slice(0, 2_000), lang: "lua" }) : undefined,
-		renderResult: resultNode,
+		renderCall: (args, options) =>
+			options.expanded ? textNode(args.code.slice(0, 2_000), { wrap: "word" }) : undefined,
+		renderResult: (result, _options): UiNode => {
+			const details = result.details;
+			if (!details) return textResult(undefined, result.isError === true);
+			const state = activeBridge?.id === details.bridgeId && activeBridge.alive && !activeBridge.closed
+				? activeBridge
+				: undefined;
+			if (!state) return textResult(details, result.isError === true);
+			const body: UiNode[] = [viewBody(state, details)];
+			if (details.result !== undefined || details.action !== undefined) {
+				const output = details.action !== undefined
+					? { result: details.result ?? null, action: details.action }
+					: details.result ?? null;
+				body.push(textNode(JSON.stringify(output), { wrap: "word" }));
+			}
+			if (details.error) body.push(textNode(details.error, { role: "omp.tool.error" }));
+			return colNode(body);
+		},
 	});
 
 	pi.on("session_start", (_event, ctx) => {
